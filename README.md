@@ -1,22 +1,47 @@
 # Xray VLESS REALITY 交互式部署
 
-部署向导适用于运行 systemd 的 Debian 或 Ubuntu amd64 服务器。它会确认客户端连接地址、监听端口、伪装站和 SNI，安装 Xray，并生成适合 Clash Verge 或 mihomo 的客户端配置。
+在运行 systemd 的 Debian 或 Ubuntu amd64 服务器上安装 Xray，并生成 Clash Verge 或 mihomo 客户端配置。
 
-## 从 GitHub 启动部署
+## 从本机一行启动
 
-在服务器的交互终端执行。需要 `curl`、`sudo` 和系统自带的 `sha256sum`。精简 Debian 缺少 `curl` 时，先执行 `sudo apt-get update && sudo apt-get install -y curl`。
+先确认能 SSH 登录服务器，且管理账号可用 `sudo`。服务器需要 `curl` 和 `sha256sum`，精简 Debian 缺少 `curl` 时可在服务器上先执行 `sudo apt-get update && sudo apt-get install -y curl`。
+
+在**本机终端**执行下面一行，把 `管理账号@服务器地址` 换成实际 SSH 地址。若使用指定密钥，可在 `ssh -t` 后添加 `-i /路径/私钥`。
 
 ```bash
-(f=$(mktemp) && trap 'rm -f -- "$f"' EXIT && curl --proto '=https' -fsSL https://raw.githubusercontent.com/YCDR-810518/vpn-deploy/main/deploy-xray-reality.sh -o "$f" && printf 'f445dce6bcd63779a8f2663cdb9783c2fd33a76f3e1f3e6fdcfe6f12884f88de  %s\n' "$f" | sha256sum -c --status && sudo bash "$f")
+ssh -t 管理账号@服务器地址 'f=$(mktemp) && trap "rm -f -- \"\$f\"" EXIT && curl -q --proto "=https" -fsSL https://raw.githubusercontent.com/YCDR-810518/vpn-deploy/2e59e77591706be9fbce636bf2f85c2dae8e04a9/deploy-xray-reality.sh -o "$f" && printf "%s  %s\n" f445dce6bcd63779a8f2663cdb9783c2fd33a76f3e1f3e6fdcfe6f12884f88de "$f" | sha256sum -c --status && sudo bash "$f"'
 ```
 
-命令先下载并校验脚本，再从文件运行，终端仍可用于回答向导。也可以下载脚本后运行 `sudo bash deploy-xray-reality.sh`，用 `bash deploy-xray-reality.sh --help` 查看选项。维护者更新脚本时需同步更新命令里的 SHA-256。
+服务器会下载固定提交中的脚本，先核对 SHA-256，再以 `sudo` 启动向导。`ssh -t` 让你可以直接在本机回答提示。
+
+### 已经登录服务器时
+
+在服务器终端直接执行。
+
+```bash
+(f=$(mktemp) && trap 'rm -f -- "$f"' EXIT && curl -q --proto '=https' -fsSL https://raw.githubusercontent.com/YCDR-810518/vpn-deploy/2e59e77591706be9fbce636bf2f85c2dae8e04a9/deploy-xray-reality.sh -o "$f" && printf 'f445dce6bcd63779a8f2663cdb9783c2fd33a76f3e1f3e6fdcfe6f12884f88de  %s\n' "$f" | sha256sum -c --status && sudo bash "$f")
+```
 
 ## 在向导中填写参数
 
-1. VPS 使用客户端可达的公网 IPv4 或域名。VMware NAT 测试使用宿主机可达的客机 IPv4。
-2. 默认监听 TCP `443`，伪装站默认是 `www.samsung.com`，SNI 默认跟随伪装站。云安全组需要允许客户端访问所选端口。
-3. 核对摘要，输入 `y` 开始安装。覆盖已有部署会要求输入 `REPLACE`，备份后生成新凭据。
-4. 部署后，在服务器用 `systemctl status xray` 检查运行情况，并在客户端导入 `/root/clash-config.yaml`，用实际请求验收。
+1. 客户端连接地址填客户端可达的地址。VPS 用公网 IPv4 或域名。VMware NAT 实验用宿主机可达的客机 IPv4，重装后在客机用 `ip -br -4 addr` 确认。
+2. 监听端口默认是 TCP `443`。伪装站默认是 `www.samsung.com`，SNI 默认跟随伪装站。VPS 的云安全组需要允许客户端访问所选端口。
+3. 核对摘要，输入 `y` 开始安装，直接回车取消。覆盖已有部署时需输入 `REPLACE` 并再次确认，脚本会备份旧文件后生成新凭据。
 
-`/root/clash-config.yaml` 和 `/root/vless-link.txt` 含客户端凭据。使用 SSH 私下传输，并保存在仓库之外。
+## 取回配置并验证
+
+在服务器用 `systemctl is-active xray` 确认服务状态。然后在本机执行下面的命令取回客户端 YAML。文件会下载到权限受限的临时目录，下载成功后清理服务器上管理账号目录里的副本。如使用单独的 SSH 私钥，给这里的 `ssh` 和 `scp` 也加相同的 `-i` 参数。
+
+```bash
+HOST='管理账号@服务器地址'
+CLIENT_DIR=$(mktemp -d)
+ssh -t "$HOST" 'install -d -m 700 "$HOME/vpn-deploy" && sudo install -m 600 -o "$(id -u)" -g "$(id -g)" /root/clash-config.yaml "$HOME/vpn-deploy/clash-config.yaml"' &&
+  scp "$HOST:vpn-deploy/clash-config.yaml" "$CLIENT_DIR/clash-config.yaml" &&
+  chmod 600 "$CLIENT_DIR/clash-config.yaml" &&
+  printf '客户端配置：%s\n' "$CLIENT_DIR/clash-config.yaml" &&
+  ssh "$HOST" 'rm -f -- "$HOME/vpn-deploy/clash-config.yaml"'
+```
+
+将输出路径里的 YAML 导入 Clash Verge，选用规则模式。经 Clash 发出一次实际请求，确认日志命中 `PROXY[vps-reality]`。VPS 场景还要核对实际公网出口。
+
+`/root/clash-config.yaml` 和 `/root/vless-link.txt` 含客户端凭据，请存放在仓库之外。
