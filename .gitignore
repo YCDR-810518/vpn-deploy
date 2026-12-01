@@ -1,0 +1,9 @@
+/clash-config.yaml
+/vless-link.txt
+/clash-test-vm.yaml
+/verge-ext-proxies.yaml
+/verge-global-script.js
+/config.json
+/.env
+/*.key
+/*.pem
