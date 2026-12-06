@@ -3,6 +3,21 @@
 set -euo pipefail
 umask 077
 
+# Management modes require the full repository checkout.
+case "${1:-}" in
+  --install-manager|--install-agent|--adopt-managed)
+    manager_mode=$1
+    shift
+    manager_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    [[ -f $manager_dir/install-manager.sh ]] || { echo '管理安装请下载完整仓库，按 README 执行 install-manager.sh。' >&2; exit 1; }
+    if [[ $manager_mode == --install-manager ]]; then
+      exec bash "$manager_dir/install-manager.sh" --controller "$@"
+    fi
+    exec bash "$manager_dir/install-manager.sh" --node "$@"
+    ;;
+esac
+
+
 UNIT=xray.service
 UNIT_FILE=/etc/systemd/system/xray.service
 XRAY_BIN=/usr/local/bin/xray
@@ -89,6 +104,9 @@ for file in "${files[@]}"; do
 done
 if [[ -e $UNIT_FILE && ! -f $CONFIG_FILE ]]; then
   fail "已有服务单元缺少 $CONFIG_FILE，请先恢复原配置。"
+fi
+if [[ -f /etc/vpn-manager/managed-node ]] && (( ! secure_existing )); then
+  fail '此节点已受 vpnctl 管理。升级管理程序请使用 install-manager.sh --upgrade-agent。'
 fi
 if (( existing && ! interactive && ! replace && ! secure_existing )); then
   fail '检测到已有 Xray 文件。使用交互模式复核，或显式提供 --replace-existing。'

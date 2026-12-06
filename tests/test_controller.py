@@ -1,0 +1,120 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
+import time
+
+from fastapi.testclient import TestClient
+import pytest
+import yaml
+
+from vpn_manager.api import create_app
+from vpn_manager.store import Store, GRANT_BYTES
+
+META={'server':'192.0.2.1','port':443,'sni':'example.com','public_key':'A'*43,'short_id':'00112233'}
+
+
+@pytest.fixture
+def system(tmp_path):
+    path=tmp_path/'controller.sqlite3'
+    store=Store(path); store.initialize('https://sub.example.com')
+    for node in ('tokyo','hk'):
+        enrollment=store.create_node(node)
+        store.enroll(node,enrollment,META,node*20)
+    store.group_set('all',['tokyo','hk'],create=True)
+    return store,TestClient(create_app(path))
+
+
+def report(store,node,seq,usage=None):
+    return store.sync(node,node*20,{'seq':seq,'usage':usage or [],'error':''})
+
+
+def test_cross_node_quota_is_reserved_atomically_and_duplicate_reports_dont_regrant(system):
+    store,_=system
+    store.create_subscription('c1','all',30,GRANT_BYTES)
+    with ThreadPoolExecutor(2) as executor:
+        results=list(executor.map(lambda n:report(store,n,1),('tokyo','hk')))
+    assert sum(r['members'][0]['ceiling'] for r in results)==GRANT_BYTES
+    granted=next(node for node,r in zip(('tokyo','hk'),results) if r['members'][0]['ceiling'])
+    before=report(store,granted,1)['members'][0]
+    again=report(store,granted,1)['members'][0]
+    assert before['ceiling']==again['ceiling']==GRANT_BYTES
+
+
+def test_usage_idempotence_authorization_and_token_rotation(system):
+    store,client=system
+    link=store.create_subscription('c1','all',30,2*GRANT_BYTES)
+    route='/s/'+link.split('/s/')[1]
+    assert client.get(route).status_code==503
+    member=report(store,'tokyo',1)['members'][0]
+    sample={'id':member['id'],'up':1200,'down':3400,'enabled':True,'revision':member['revision']}
+    report(store,'tokyo',2,[sample]); report(store,'tokyo',2,[sample])
+    assert store.list_rows('subs')[0]['used']==4600
+    response=client.get(route)
+    assert response.status_code==200
+    assert yaml.safe_load(response.text)['proxies'][0]['uuid']==member['uuid']
+    assert response.headers['cache-control']=='no-store'
+    assert 'upload=1200' in response.headers['subscription-userinfo']
+    next_link=store.change_subscription('c1','rotate-link')
+    assert client.get(route).status_code==403
+    assert client.get('/s/'+next_link.split('/s/')[1]).status_code==200
+    regressed=sample|{'up':0}
+    with pytest.raises(ValueError): report(store,'tokyo',3,[regressed])
+    assert store.list_rows('subs')[0]['used']==4600
+
+
+def test_suspension_revokes_all_members_and_keeps_unconfirmed_reservations(system):
+    store,_=system
+    store.create_subscription('c1','all',30,GRANT_BYTES)
+    member=report(store,'tokyo',1)['members'][0]
+    store.change_subscription('c1','suspend')
+    decision=report(store,'tokyo',2)['members'][0]
+    assert not decision['enabled']
+    assert decision['ceiling']==member['ceiling']
+    store.change_subscription('c1','resume')
+    assert report(store,'tokyo',3)['members'][0]['enabled']
+    store.revoke_node('tokyo')
+    assert not report(store,'tokyo',4)['members'][0]['enabled']
+
+
+def test_group_changes_and_credential_rotation_never_reuse_old_uuid(system):
+    store,_=system
+    store.create_subscription('c1','all',30,3*GRANT_BYTES)
+    old=report(store,'tokyo',1)['members'][0]
+    store.change_subscription('c1','rotate-credentials')
+    members=report(store,'tokyo',2)['members']
+    assert len(members)==2 and not members[0]['enabled']
+    assert members[1]['uuid']!=old['uuid']
+    store.group_set('all',['hk'])
+    assert not any(m['enabled'] for m in report(store,'tokyo',3)['members'])
+    assert report(store,'hk',1)['members'][0]['enabled']
+
+
+def test_api_auth_body_validation_and_single_use_enrollment(system):
+    store,client=system
+    assert client.post('/agent/tokyo/sync',json={'seq':1,'usage':[]}).status_code==401
+    assert client.post('/agent/hk/sync',headers={'Authorization':'Bearer '+('tokyo'*20)},json={'seq':1,'usage':[]}).status_code==403
+    code=store.create_node('sg')
+    body={'name':'sg','enrollment':code,'node_secret':'secret'*8,'metadata':META}
+    assert client.post('/agent/enroll',json=body).status_code==200
+    assert client.post('/agent/enroll',json=body).status_code==200  # retry lost response
+    assert client.post('/agent/enroll',json=body|{'node_secret':'different'*8}).status_code==403
+    assert client.post('/agent/tokyo/sync',json={'seq':-1,'usage':[]}).status_code==422
+    assert client.post('/agent/tokyo/sync',content=b'x'*(1024*1024+1)).status_code==413
+
+
+def test_quota_expiry_renewal_and_online_backup(system,tmp_path):
+    store,_=system
+    store.create_subscription('c1','all',1,100)
+    member=report(store,'tokyo',1)['members'][0]
+    report(store,'tokyo',2,[{'id':member['id'],'up':30,'down':70,'enabled':True,'revision':1}])
+    assert not report(store,'tokyo',3)['members'][0]['enabled']
+    store.change_subscription('c1','add-quota',100)
+    assert report(store,'tokyo',4)['members'][0]['enabled']
+    with store.transaction() as c: c.execute('UPDATE subscriptions SET expires=?',(int(time.time())-1,))
+    assert not report(store,'tokyo',5)['members'][0]['enabled']
+    store.change_subscription('c1','renew',30)
+    assert report(store,'tokyo',6)['members'][0]['enabled']
+    backup=tmp_path/'backup.db'
+    store.backup(backup)
+    assert Store(backup).list_rows('subs')==store.list_rows('subs')
+    assert backup.stat().st_mode&0o777==0o600
+    with pytest.raises(FileExistsError): store.backup(backup)
