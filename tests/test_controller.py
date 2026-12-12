@@ -50,7 +50,27 @@ def test_usage_idempotence_authorization_and_token_rotation(system):
     assert store.list_rows('subs')[0]['used']==4600
     response=client.get(route)
     assert response.status_code==200
-    assert yaml.safe_load(response.text)['proxies'][0]['uuid']==member['uuid']
+    config = yaml.safe_load(response.text)
+    assert config['proxies'][0]['uuid'] == member['uuid']
+    assert config['proxy-groups'] == [{'name': 'PROXY', 'type': 'select', 'proxies': ['tokyo']}]
+    assert config['rules'] == [
+        'DOMAIN-SUFFIX,kucoin.eu,PROXY',
+        'DOMAIN-SUFFIX,upbit.com,PROXY',
+        'DOMAIN-SUFFIX,upbit.co.id,PROXY',
+        'RULE-SET,crypto,PROXY',
+        'RULE-SET,private-ip,DIRECT,no-resolve',
+        'RULE-SET,cn-domain,DIRECT',
+        'RULE-SET,cn-ip,DIRECT,no-resolve',
+        'MATCH,PROXY',
+    ]
+    assert {name: provider['behavior'] for name, provider in config['rule-providers'].items()} == {
+        'crypto': 'domain', 'private-ip': 'ipcidr', 'cn-domain': 'domain', 'cn-ip': 'ipcidr',
+    }
+    for provider in config['rule-providers'].values():
+        assert provider['type'] == 'http'
+        assert provider['format'] == 'mrs'
+        assert provider['proxy'] == 'PROXY'
+        assert provider['interval'] == 86400
     assert response.headers['cache-control']=='no-store'
     assert 'upload=1200' in response.headers['subscription-userinfo']
     next_link=store.change_subscription('c1','rotate-link')

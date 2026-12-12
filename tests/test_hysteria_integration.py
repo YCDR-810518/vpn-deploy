@@ -49,6 +49,9 @@ def test_real_hysteria_download_meter_quota_revoke_resume_restart_and_lease(tmp_
    link=store.create_subscription('c','test',30,128*1024)
    agent.sync();agent.sample();agent.sync()
    cfg,_=store.subscription_config(link.split('/s/')[1].split('/')[0])
+   # Keep the loopback test origin behind Hysteria and avoid external rule downloads.
+   cfg.pop('rule-providers', None)
+   cfg['rules'] = ['MATCH,PROXY']
    identity=next(iter(agent.xray.users()))
    password=cfg['proxies'][0]['password']
    assert agent.xray.authenticate(password)=={'ok':True,'id':identity}

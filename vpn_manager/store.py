@@ -257,7 +257,38 @@ class Store:
                 proxies.append(proxy)
             if not proxies:
                 raise LookupError('Node authorization pending')
-            config = {'proxies':proxies,'proxy-groups':[{'name':'PROXY','type':'select','proxies':[p['name'] for p in proxies]}], 'rules':['MATCH,PROXY']}
+            ruleset_base = 'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo'
+            rule_providers = {
+                name: {
+                    'type': 'http',
+                    'behavior': behavior,
+                    'format': 'mrs',
+                    'url': f'{ruleset_base}/{path}.mrs',
+                    'interval': 86400,
+                    'proxy': 'PROXY',
+                }
+                for name, behavior, path in (
+                    ('crypto', 'domain', 'geosite/category-cryptocurrency'),
+                    ('private-ip', 'ipcidr', 'geoip/private'),
+                    ('cn-domain', 'domain', 'geosite/cn'),
+                    ('cn-ip', 'ipcidr', 'geoip/cn'),
+                )
+            }
+            config = {
+                'proxies': proxies,
+                'proxy-groups': [{'name': 'PROXY', 'type': 'select', 'proxies': [p['name'] for p in proxies]}],
+                'rule-providers': rule_providers,
+                'rules': [
+                    'DOMAIN-SUFFIX,kucoin.eu,PROXY',
+                    'DOMAIN-SUFFIX,upbit.com,PROXY',
+                    'DOMAIN-SUFFIX,upbit.co.id,PROXY',
+                    'RULE-SET,crypto,PROXY',
+                    'RULE-SET,private-ip,DIRECT,no-resolve',
+                    'RULE-SET,cn-domain,DIRECT',
+                    'RULE-SET,cn-ip,DIRECT,no-resolve',
+                    'MATCH,PROXY',
+                ],
+            }
             return config, {'upload':totals[0],'download':totals[1],'total':sub['quota'],'expire':sub['expires']}
 
     def list_rows(self, kind):
