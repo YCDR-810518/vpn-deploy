@@ -63,6 +63,8 @@ class Store:
                     active INTEGER NOT NULL DEFAULT 1, up INTEGER NOT NULL DEFAULT 0,
                     down INTEGER NOT NULL DEFAULT 0, ceiling INTEGER NOT NULL DEFAULT 0,
                     confirmed_enabled INTEGER NOT NULL DEFAULT 0, confirmed_revision INTEGER DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS deleted_members(
+                    id TEXT PRIMARY KEY, node TEXT NOT NULL REFERENCES nodes(name));
                 CREATE TABLE IF NOT EXISTS audit(
                     id INTEGER PRIMARY KEY, at INTEGER NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
             ''')
@@ -96,6 +98,7 @@ class Store:
                 raise ValueError('Unknown node')
             c.execute('UPDATE group_nodes SET node=? WHERE node=?', (new, old))
             c.execute('UPDATE members SET node=? WHERE node=?', (new, old))
+            c.execute('UPDATE deleted_members SET node=? WHERE node=?', (new, old))
             self.audit(c, 'node.rename', {'old':old,'new':new})
 
     def reissue_node(self, name):
@@ -175,6 +178,32 @@ class Store:
             self.audit(c, 'sub.'+action, {'name':name,'amount':amount})
         return self.link(token) if token else None
 
+    def prepare_subscription_deletion(self, name):
+        with self.transaction(False) as c:
+            sub = c.execute('SELECT enabled,token_hash,revision FROM subscriptions WHERE name=?', (name,)).fetchone()
+        if not sub:
+            raise ValueError('订阅已不存在，请刷新列表')
+        if sub['enabled']:
+            raise ValueError('请先按 s 停用订阅')
+        return sub['token_hash'], sub['revision']
+
+    def delete_subscription(self, name, expected_version):
+        with self.transaction() as c:
+            sub = c.execute('SELECT group_name,enabled,token_hash,revision FROM subscriptions WHERE name=?',
+                            (name,)).fetchone()
+            if not sub or (sub['token_hash'], sub['revision']) != expected_version:
+                raise ValueError('订阅已变化，请刷新后重新选择')
+            if sub['enabled']:
+                raise ValueError('请先按 s 停用订阅')
+            usage = c.execute('''SELECT coalesce(sum(up),0),coalesce(sum(down),0)
+                FROM members WHERE subscription=?''', (name,)).fetchone()
+            c.execute('INSERT INTO deleted_members SELECT id,node FROM members WHERE subscription=?', (name,))
+            c.execute('DELETE FROM members WHERE subscription=?', (name,))
+            c.execute('DELETE FROM subscriptions WHERE name=?', (name,))
+            self.audit(c, 'sub.delete', {
+                'name': name, 'group': sub['group_name'], 'upload': usage[0], 'download': usage[1],
+            })
+
     @staticmethod
     def provision_members(c, node):
         subscriptions = c.execute('''SELECT s.name FROM subscriptions s JOIN group_nodes g
@@ -193,11 +222,22 @@ class Store:
             seq = report['seq']
             # Old requests cannot undo a newer acknowledgement or double-allocate allowance.
             fresh = seq > node['report_seq']
+            revoked = []
             if fresh:
                 for sample in report['usage']:
                     member = c.execute('SELECT * FROM members WHERE id=? AND node=?', (sample['id'],name)).fetchone()
                     if not member:
-                        raise ValueError('Unknown member')
+                        deleted = c.execute('SELECT 1 FROM deleted_members WHERE id=? AND node=?',
+                                            (sample['id'],name)).fetchone()
+                        if not deleted:
+                            raise ValueError('Unknown member')
+                        # Existing agents keep reporting removed members. Send a disabled entry
+                        # so even an agent with a cached lease can revoke the old credential.
+                        revoked.append({
+                            'id': sample['id'], 'uuid': '', 'revision': sample['revision'],
+                            'enabled': False, 'ceiling': 0, 'lease_until': now,
+                        })
+                        continue
                     up, down = sample['up'], sample['down']
                     if up < member['up'] or down < member['down']:
                         raise ValueError('Node usage went backwards; recovery requires review')
@@ -226,7 +266,7 @@ class Store:
                 output.append({'id':member['id'],'uuid':member['uuid'],'revision':member['revision'],
                                'enabled':desired,'ceiling':ceiling,
                                'lease_until':min(now+LEASE_SECONDS,member['expires']) if desired else now})
-            return {'members':output, 'server_time':now}
+            return {'members':output + revoked, 'server_time':now}
 
     def subscription_config(self, token):
         now = time.time()

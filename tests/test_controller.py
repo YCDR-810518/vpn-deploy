@@ -107,6 +107,59 @@ def test_group_changes_and_credential_rotation_never_reuse_old_uuid(system):
     assert not any(m['enabled'] for m in report(store,'tokyo',3)['members'])
     assert report(store,'hk',1)['members'][0]['enabled']
 
+def test_delete_revokes_cached_members_without_interrupting_other_subscriptions(system):
+    store, client = system
+    deleted_link = store.create_subscription('deleted', 'all', 30, 2 * GRANT_BYTES)
+    other_link = store.create_subscription('other', 'all', 30, 2 * GRANT_BYTES)
+    initial = {m['id']: m for m in report(store, 'tokyo', 1)['members']}
+    with store.transaction(False) as c:
+        member_ids = dict(c.execute('SELECT subscription,id FROM members WHERE node=?', ('tokyo',)))
+    deleted, other = (initial[member_ids[name]] for name in ('deleted', 'other'))
+    deleted_usage = {'id': deleted['id'], 'up': 17, 'down': 32, 'enabled': True,
+                     'revision': deleted['revision']}
+    other_usage = {'id': other['id'], 'up': 0, 'down': 0, 'enabled': True,
+                   'revision': other['revision']}
+    report(store, 'tokyo', 2, [deleted_usage, other_usage])
+    with pytest.raises(ValueError, match='先按 s 停用'):
+        store.prepare_subscription_deletion('deleted')
+
+    store.change_subscription('deleted', 'suspend')
+    version = store.prepare_subscription_deletion('deleted')
+    store.delete_subscription('deleted', version)
+    assert [row['name'] for row in store.list_rows('subs')] == ['other']
+    assert client.get('/s/' + deleted_link.split('/s/')[1]).status_code == 403
+    assert client.get('/s/' + other_link.split('/s/')[1]).status_code == 200
+    latest = store.list_rows('audit')[0]
+    assert latest['action'] == 'sub.delete'
+    assert json.loads(latest['detail']) == {'name': 'deleted', 'group': 'all', 'upload': 17, 'download': 32}
+
+    store.rename_node('tokyo', 'tokyo-vless')
+    response = store.sync('tokyo-vless', 'tokyo' * 20, {
+        'seq': 3, 'usage': [deleted_usage, other_usage], 'error': '',
+    })
+    decisions = {member['id']: member for member in response['members']}
+    revoked = decisions[deleted['id']]
+    assert (revoked['enabled'], revoked['uuid'], revoked['lease_until']) == (False, '', response['server_time'])
+    assert decisions[other['id']]['enabled']
+    with pytest.raises(ValueError, match='Unknown member'):
+        report(store, 'hk', 1, [deleted_usage])
+
+def test_delete_confirmation_expires_when_subscription_changes_or_is_recreated(system):
+    store, _ = system
+    store.create_subscription('c1', 'all', 30, GRANT_BYTES)
+    store.change_subscription('c1', 'suspend')
+    version = store.prepare_subscription_deletion('c1')
+    store.change_subscription('c1', 'resume')
+    with pytest.raises(ValueError, match='已变化'):
+        store.delete_subscription('c1', version)
+    store.change_subscription('c1', 'suspend')
+    store.delete_subscription('c1', store.prepare_subscription_deletion('c1'))
+    store.create_subscription('c1', 'all', 30, GRANT_BYTES)
+    store.change_subscription('c1', 'suspend')
+    with pytest.raises(ValueError, match='已变化'):
+        store.delete_subscription('c1', version)
+    assert store.list_rows('subs')[0]['name'] == 'c1'
+
 
 def test_api_auth_body_validation_and_single_use_enrollment(system):
     store,client=system

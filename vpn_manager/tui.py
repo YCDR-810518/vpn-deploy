@@ -682,7 +682,7 @@ class App:
             "overview": "r 刷新  b 备份  Tab 切换  ? 帮助  q 退出",
             "nodes": "c 新建  i 重发  x 撤销  r 刷新  b 备份  q 退出",
             "groups": "c 新建  e 编辑  r 刷新  b 备份  q 退出",
-            "subs": "c 开通  u 用量  r 续期  a 加量  s 暂停  l 换链  k 换凭据  R 刷新  q 退出",
+            "subs": "c 开通  s 暂停  d 删除停用  u 用量  r 续期  a 加量  l 换链  K 换凭据  R 刷新  q 退出",
             "audit": "↑↓ 滚动  r 刷新  b 备份  q 退出",
             "help": "Esc 返回  q 退出",
         }
@@ -896,7 +896,8 @@ class App:
             "",
             "订阅",
             "  c 开通    u 用量    r 续期    a 加量",
-            "  s 暂停/恢复    l 换订阅链接    k 换节点凭据    Enter 详情",
+            "  s 暂停/恢复    d 删除停用订阅    Enter 详情",
+            "  l 换订阅链接    K 换节点凭据",
             "",
             "安全",
             "  订阅链接和节点接入码只显示一次；在弹窗里按 s 保存到",
@@ -1130,6 +1131,8 @@ class App:
             self.add_quota()
         elif key in ("s", "S"):
             self.toggle_sub()
+        elif key in ("d", "D"):
+            self.delete_sub()
         elif key in ("l", "L"):
             self.rotate_link()
         elif key in ("k", "K"):
@@ -1415,6 +1418,29 @@ class App:
             f"{verb}订阅 {name}？\n暂停主要阻止新连接；已建立的连接可能继续一段时间。"
             if action == "suspend"
             else f"恢复订阅 {name}？节点同步后重新下发授权。",
+            confirm,
+        )
+
+    def delete_sub(self) -> None:
+        sub = self.selected_row("subs")
+        if not sub:
+            return
+        name = sub["name"]
+        try:
+            expected_version = self.store.prepare_subscription_deletion(name)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            self.set_message(f"无法删除：{error}", "warn")
+            return
+
+        def confirm() -> None:
+            self.store.delete_subscription(name, expected_version)
+            self.refresh(quiet=True)
+            self.selected["subs"] = min(self.selected["subs"], max(0, len(self.subs) - 1))
+            self.set_message(f"订阅 {name} 已删除")
+
+        self.modal = ConfirmModal(
+            "删除停用订阅",
+            f"永久删除订阅 {name}？\n订阅记录和用量明细将删除，旧链接不可恢复。",
             confirm,
         )
 
